@@ -156,4 +156,4 @@ python3 kakao-tile.py --write-example-config
 
 ## 라이선스
 
-MIT License. 자세한 내용은 LICENSE 파일을 참고하세요.
+MIT License. 저작권자는 bueno입니다. 자세한 내용은 LICENSE 파일을 참고하세요.
