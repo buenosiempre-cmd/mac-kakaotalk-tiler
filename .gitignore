@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+venv/
+# 실행 중 생기는 상태·로그는 ~/.config/mac-kakaotalk-tiler/ 에 둡니다.
+# 실수로 저장소에 넣지 않도록 같은 이름도 무시합니다.
+tile-order.txt
+left-position.txt
+*.log
+config.json

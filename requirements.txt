@@ -1,0 +1,2 @@
+# 이 도구는 macOS에 기본으로 있는 Python 3와 osascript만 사용합니다.
+# 추가로 설치할 pip 패키지는 없습니다.
