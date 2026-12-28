@@ -5,15 +5,17 @@
 # 차례로 붙입니다. 각 창은 모니터 폭의 약 1/4이며, 높이는 메뉴 막대 아래부터
 # 화면(또는 Dock) 위까지 채웁니다. 채팅창이 적어도 가로로 늘리지 않습니다.
 # 채팅창이 칸 수보다 많으면 가장 최근에 연 창만 칸에 두고, 나머지는 마지막
-# 칸에 겹칩니다.
+# 칸에 겹칩니다. 사진 보기·프로필 사진 창은 채팅창이 아니므로 옮기지 않습니다.
 #
-# 입력·클릭·메시지 발송은 하지 않으며, 가능하면 원래 앞에 있던 앱을 유지합니다.
+# 입력·클릭·메시지 발송은 하지 않으며, 다른 앱의 포커스를 빼앗거나
+# 이전 앱으로 되돌리지 않습니다.
 """macOS KakaoTalk window tiler."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -38,6 +40,14 @@ MIN_ROOM_W = 280
 MIN_ROOM_H = 400
 MIN_WINDOW = 80
 
+# 이름이 비었거나 "missing value"인 창은 채팅방이 아닙니다.
+NONAME = {"", "missing value"}
+
+# 사진 보기 창 이름은 "보낸 사람, 2026. 12. 28." 형식이고,
+# 프로필 사진 창은 "○○님의 프로필 사진"·"나의 프로필 사진",
+# 파일 사진 보기 창은 "○○님의 사진"입니다.
+PHOTO_VIEWER_DATE = re.compile(r",\s*\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?\s*$")
+
 # 기본값. 파일·환경 변수·명령줄 인자로 덮어씁니다.
 DEFAULTS: Dict[str, Any] = {
     "display": "",
@@ -51,6 +61,13 @@ DEFAULTS: Dict[str, Any] = {
     "data_dir": "",
     "dry_run": False,
 }
+
+# 감시기의 주기 점검 때는 already tiled 로그를 남기지 않습니다.
+QUIET = False
+
+SNAPSHOT_MAX_AGE = 1.5
+POS_TOL = 2
+VERIFY_DELAYS = (0.05, 0.2, 0.4)
 
 LIST_SCRIPT = r'''
 tell application "System Events"
@@ -73,6 +90,28 @@ tell application "System Events"
   return out
 end tell
 '''
+
+# 단독 실행 등으로 스냅샷이 없을 때만 쓰는 예비 조회. 같은 값을 JXA 일괄 조회로 읽습니다.
+LIST_JXA = r"""
+function run() {
+  var se = Application("System Events");
+  var p = se.processes.whose({name: "KakaoTalk"});
+  if (p.length === 0) return "NO_PROCESS";
+  var ws = p[0].windows;
+  var names = ws.name(), pos = [], siz = [], mins = [];
+  try { pos = ws.position(); } catch (e) { pos = []; }
+  try { siz = ws.size(); } catch (e) { siz = []; }
+  try { mins = ws.attributes.byName("AXMinimized").value(); } catch (e) { mins = []; }
+  var arr = [];
+  for (var i = 0; i < names.length; i++) {
+    var o = {n: names[i] === null ? "" : String(names[i])};
+    if (pos[i] && siz[i]) { o.x = Math.round(pos[i][0]); o.y = Math.round(pos[i][1]); o.w = Math.round(siz[i][0]); o.h = Math.round(siz[i][1]); }
+    o.m = mins[i] === true;
+    arr.push(o);
+  }
+  return JSON.stringify(arr);
+}
+"""
 
 SCREENS_SCRIPT = r'''
 ObjC.import("AppKit");
@@ -107,8 +146,22 @@ out.join("\n");
 '''
 
 
+def is_photo_viewer_name(name: str) -> bool:
+    name = (name or "").strip()
+    if not name:
+        return False
+    if PHOTO_VIEWER_DATE.search(name):
+        return True
+    if name.endswith("프로필 사진") or name.endswith("님의 사진") or name.endswith("'s photo"):
+        return True
+    return name in {"앨범", "Album"}
+
+
 def is_chat_name(name: str) -> bool:
-    return bool(name) and name not in MAIN_NAMES and name not in IGNORE_NAMES
+    name = (name or "").strip()
+    if is_photo_viewer_name(name):
+        return False
+    return bool(name) and name not in NONAME and name not in MAIN_NAMES and name not in IGNORE_NAMES
 
 
 def is_chat_window(win: Dict[str, Any]) -> bool:
@@ -141,6 +194,10 @@ def pos_path(cfg: Dict[str, Any]) -> Path:
     return data_dir_from(cfg) / "left-position.txt"
 
 
+def snapshot_path(cfg: Dict[str, Any]) -> Path:
+    return data_dir_from(cfg) / "windows.json"
+
+
 def log(cfg: Dict[str, Any], msg: str) -> None:
     line = f"{ts()} | {msg}\n"
     path = log_path(cfg)
@@ -150,7 +207,8 @@ def log(cfg: Dict[str, Any], msg: str) -> None:
             f.write(line)
     except OSError:
         pass
-    print(line, end="")
+    if not QUIET:
+        print(line, end="")
 
 
 def run_osa(script: str, timeout: int = 12, javascript: bool = False) -> Tuple[int, str, str]:
@@ -375,18 +433,62 @@ def format_screen(s: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     )
 
 
-def list_kakao_windows() -> Optional[List[Dict[str, Any]]]:
+def _records_to_wins(records: List[Any]) -> List[Dict[str, Any]]:
+    """poller 기록(앞→뒤 순서)을 기존 목록 형식으로 바꿉니다. idx는 창 순번(1부터)."""
+    wins: List[Dict[str, Any]] = []
+    for i, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            continue
+        name = str(rec.get("n") or "").strip()
+        if not name or name == "missing value":
+            continue
+        if "x" not in rec or "w" not in rec:
+            continue
+        try:
+            x, y, w, h = int(rec["x"]), int(rec["y"]), int(rec["w"]), int(rec["h"])
+        except (TypeError, ValueError):
+            continue
+        if rec.get("m") is True or w < MIN_WINDOW or h < MIN_WINDOW:
+            continue
+        wins.append(dict(name=name, x=x, y=y, w=w, h=h, idx=i + 1))
+    return wins
+
+
+def read_snapshot(
+    cfg: Dict[str, Any],
+    after: Optional[float] = None,
+    max_age: float = SNAPSHOT_MAX_AGE,
+) -> Optional[Dict[str, Any]]:
+    """감시기가 적은 최신 창 목록. after(벽시계)보다 나중에 받은 값이어야 하고, 오래됐으면 None."""
+    path = snapshot_path(cfg)
+    try:
+        data = json.loads(path.read_text(encoding="utf8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    t = float(data.get("t") or 0)
+    if time.time() - t > max_age:
+        return None
+    if after is not None and t < after:
+        return None
+    return data
+
+
+def _list_osa(cfg: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
     code, out, err = run_osa(LIST_SCRIPT)
     if code != 0:
         return None
     if out == "NO_PROCESS":
         return []
     wins: List[Dict[str, Any]] = []
-    for line in out.splitlines():
+    for i, line in enumerate(out.splitlines()):
         p = line.split("\t")
         if len(p) < 6:
             continue
-        name = p[0]
+        name = (p[0] or "").strip()
+        if not name or name == "missing value":
+            continue
         try:
             x, y, w, h = int(float(p[1])), int(float(p[2])), int(float(p[3])), int(float(p[4]))
         except ValueError:
@@ -394,8 +496,367 @@ def list_kakao_windows() -> Optional[List[Dict[str, Any]]]:
         minimized = p[5].lower() == "true"
         if minimized or w < MIN_WINDOW or h < MIN_WINDOW:
             continue
-        wins.append(dict(name=name, x=x, y=y, w=w, h=h))
+        wins.append(dict(name=name, x=x, y=y, w=w, h=h, idx=i + 1))
     return wins
+
+
+def _list_direct(cfg: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    try:
+        r = subprocess.run(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e", LIST_JXA],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _list_osa(cfg)
+    if r.returncode != 0:
+        log(cfg, f"list err {(r.stderr or '').strip()[:200]}")
+        return _list_osa(cfg)
+    out = (r.stdout or "").strip()
+    if out == "NO_PROCESS":
+        return []
+    try:
+        records = json.loads(out)
+    except Exception as e:
+        log(cfg, f"list parse err {e}")
+        return _list_osa(cfg)
+    if not isinstance(records, list):
+        return _list_osa(cfg)
+    return _records_to_wins(records)
+
+
+def list_kakao_windows(
+    cfg: Optional[Dict[str, Any]] = None,
+    after: Optional[float] = None,
+    wait: float = 0.9,
+) -> Optional[List[Dict[str, Any]]]:
+    """카톡 창 목록(앞→뒤 순서). 상주 poller 스냅샷을 우선 쓰고, 없으면 한 번만 직접 조회합니다."""
+    if cfg is None:
+        cfg = default_config()
+    deadline = time.perf_counter() + (wait if after is not None else 0)
+    while True:
+        snap = read_snapshot(cfg, after=after)
+        if snap is not None:
+            if snap.get("state") == "NO_PROCESS":
+                return []
+            recs = snap.get("wins")
+            if isinstance(recs, list) and all(
+                ("x" in r) or not str(r.get("n") or "").strip() for r in recs if isinstance(r, dict)
+            ):
+                return _records_to_wins(recs)
+            break
+        if after is None or time.perf_counter() >= deadline:
+            break
+        time.sleep(0.04)
+    return _list_direct(cfg)
+
+
+# AppleScript / System Events로 창마다 이름·위치·크기를 읽으면 목록 조회와 이동이 느립니다.
+# 같은 접근성(AX) API를 파이썬 ctypes로 직접 부르면 창 조회·이동·검증이 훨씬 빠릅니다.
+# 새 프로세스를 띄우지 않으므로 WindowServer 포트 누수 위험도 없습니다. 이름으로 창을 찾습니다.
+_AX: Dict[str, Any] = {"ok": None}
+
+
+def _ax_init(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    if _AX["ok"] is not None:
+        return bool(_AX["ok"])
+    try:
+        import ctypes
+        import ctypes.util
+
+        cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
+        axs = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        axs.AXUIElementCreateApplication.restype = ctypes.c_void_p
+        axs.AXUIElementCreateApplication.argtypes = [ctypes.c_int]
+        axs.AXUIElementCopyAttributeValue.restype = ctypes.c_int
+        axs.AXUIElementCopyAttributeValue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        axs.AXUIElementSetAttributeValue.restype = ctypes.c_int
+        axs.AXUIElementSetAttributeValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        axs.AXValueGetValue.restype = ctypes.c_bool
+        axs.AXValueGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        axs.AXValueCreate.restype = ctypes.c_void_p
+        axs.AXValueCreate.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        axs.AXUIElementPerformAction.restype = ctypes.c_int
+        axs.AXUIElementPerformAction.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        axs.AXUIElementSetMessagingTimeout.restype = ctypes.c_int
+        axs.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
+
+        class CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        class CGSize(ctypes.Structure):
+            _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+        _AX.update(ctypes=ctypes, cf=cf, axs=axs, CGPoint=CGPoint, CGSize=CGSize)
+        _AX["ok"] = True
+    except Exception as e:
+        if cfg is not None:
+            log(cfg, f"ax init fail {e}")
+        _AX["ok"] = False
+    return bool(_AX["ok"])
+
+
+def _ax_str(s: str):
+    return _AX["cf"].CFStringCreateWithCString(None, s.encode("utf8"), 0x08000100)
+
+
+def _ax_attr(el, name: str):
+    ctypes = _AX["ctypes"]
+    out = ctypes.c_void_p()
+    if _AX["axs"].AXUIElementCopyAttributeValue(el, _ax_str(name), ctypes.byref(out)) != 0:
+        return None
+    return out
+
+
+def _ax_title(w) -> str:
+    v = _ax_attr(w, "AXTitle")
+    if not v:
+        return ""
+    buf = _AX["ctypes"].create_string_buffer(1024)
+    if _AX["cf"].CFStringGetCString(v, buf, 1024, 0x08000100):
+        return buf.value.decode("utf8", "replace")
+    return ""
+
+
+def _ax_windows(cfg: Optional[Dict[str, Any]] = None):
+    """카톡 AX 창 목록(앞→뒤). 실패하면 None."""
+    if not _ax_init(cfg):
+        return None
+    try:
+        pid_txt = subprocess.run(
+            ["/usr/bin/pgrep", "-x", "KakaoTalk"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout.split()
+        if not pid_txt:
+            return []
+        app = _AX["axs"].AXUIElementCreateApplication(int(pid_txt[0]))
+        _AX["axs"].AXUIElementSetMessagingTimeout(app, 2.0)
+        arr = _ax_attr(app, "AXWindows")
+        if not arr:
+            return []
+        cf = _AX["cf"]
+        return [cf.CFArrayGetValueAtIndex(arr, i) for i in range(cf.CFArrayGetCount(arr))]
+    except Exception as e:
+        if cfg is not None:
+            log(cfg, f"ax windows fail {e}")
+        return None
+
+
+def _ax_find(wins, name: str):
+    for w in wins:
+        if _ax_title(w) == name:
+            return w
+    return None
+
+
+def ax_list_windows(cfg: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+    """검증용 빠른 창 목록(AX 직접 조회). System Events와 같은 규칙으로 거릅니다. 실패하면 None."""
+    wins = _ax_windows(cfg)
+    if wins is None:
+        return None
+    ctypes = _AX["ctypes"]
+    out: List[Dict[str, Any]] = []
+    for i, el in enumerate(wins):
+        name = _ax_title(el).strip()
+        if not name or name == "missing value":
+            continue
+        pv = _ax_attr(el, "AXPosition")
+        sv = _ax_attr(el, "AXSize")
+        if not pv or not sv:
+            continue
+        p = _AX["CGPoint"]()
+        s = _AX["CGSize"]()
+        _AX["axs"].AXValueGetValue(pv, 1, ctypes.byref(p))
+        _AX["axs"].AXValueGetValue(sv, 2, ctypes.byref(s))
+        mv = _ax_attr(el, "AXMinimized")
+        minimized = bool(mv) and bool(_AX["cf"].CFBooleanGetValue(mv))
+        w, h = int(round(s.w)), int(round(s.h))
+        if minimized or w < MIN_WINDOW or h < MIN_WINDOW:
+            continue
+        out.append(dict(name=name, x=int(round(p.x)), y=int(round(p.y)), w=w, h=h, idx=i + 1))
+    return out
+
+
+def set_windows_osa(actions: List[Tuple[str, int, int, int, int]]) -> Tuple[int, str, str]:
+    """AX 직접 호출을 못 쓸 때만 쓰는 예비 경로(JXA, 이름으로 창을 찾음). 포커스는 건드리지 않습니다."""
+    payload = [dict(n=a[0], x=int(a[1]), y=int(a[2]), w=int(a[3]), h=int(a[4])) for a in actions]
+    script = r"""
+function run(argv) {
+  var acts = JSON.parse(argv[0]);
+  var se = Application("System Events");
+  var ps = se.processes.whose({name: "KakaoTalk"});
+  if (ps.length === 0) return "NO_PROCESS";
+  var p = ps[0];
+  var report = [];
+  for (var k = 0; k < acts.length; k++) {
+    var a = acts[k];
+    try {
+      var w = p.windows.byName(a.n);
+      w.position = [a.x, a.y];
+      w.size = [a.w, a.h];
+      report.push(a.n + "\tok");
+    } catch (e) {
+      report.push(a.n + "\tERR " + String(e).slice(0, 120));
+    }
+  }
+  return report.join("\n");
+}
+"""
+    r = subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-e", script, json.dumps(payload, ensure_ascii=False)],
+        capture_output=True,
+        text=True,
+        timeout=12,
+    )
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+
+def set_windows(
+    actions: List[Tuple[str, int, int, int, int]],
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, str, str]:
+    """창 위치·크기만 바꿉니다. 창을 앞으로 가져오거나 앱을 활성화하지 않고,
+    이전 앱으로 포커스를 되돌리지도 않습니다."""
+    wins = _ax_windows(cfg)
+    if wins is None:
+        return set_windows_osa(actions)
+    if not wins:
+        return 0, "NO_PROCESS", ""
+    ctypes = _AX["ctypes"]
+    report = []
+    for act in actions:
+        name, x, y, w, h = act[:5]
+        el = _ax_find(wins, name)
+        if el is None:
+            report.append(f"{name}\tERR window not found")
+            continue
+        pt = _AX["CGPoint"](float(x), float(y))
+        sz = _AX["CGSize"](float(w), float(h))
+        e1 = _AX["axs"].AXUIElementSetAttributeValue(
+            el, _ax_str("AXPosition"), _AX["axs"].AXValueCreate(1, ctypes.byref(pt))
+        )
+        e2 = _AX["axs"].AXUIElementSetAttributeValue(
+            el, _ax_str("AXSize"), _AX["axs"].AXValueCreate(2, ctypes.byref(sz))
+        )
+        if e1 != 0 or e2 != 0:
+            report.append(f"{name}\tERR ax {e1}/{e2}")
+        else:
+            report.append(f"{name}\tok")
+    return 0, "\n".join(report), ""
+
+
+def raise_windows(names_in_order: List[str], cfg: Optional[Dict[str, Any]] = None) -> None:
+    """보이는 칸의 채팅창을 AXRaise로 같은 앱 안에서만 앞으로 올립니다.
+    앱 활성화·클릭·입력은 하지 않습니다. 목록 순서대로 올리므로 마지막 이름이 맨 앞이 됩니다."""
+    if not names_in_order:
+        return
+    wins = _ax_windows(cfg)
+    if not wins:
+        return
+    done = []
+    for name in names_in_order:
+        el = _ax_find(wins, name)
+        if el is None:
+            continue
+        e = _AX["axs"].AXUIElementPerformAction(el, _ax_str("AXRaise"))
+        done.append(name if e == 0 else f"{name} ERR {e}")
+    if cfg is None:
+        return
+    if cfg.get("verbose"):
+        log(cfg, "raise visible: " + ", ".join(done))
+    else:
+        log(cfg, f"raise visible: {len(done)}")
+
+
+def verify_list(cfg: Dict[str, Any], since: Optional[float] = None) -> Optional[List[Dict[str, Any]]]:
+    wins = ax_list_windows(cfg)
+    if wins is not None:
+        return wins
+    return list_kakao_windows(cfg, after=since)
+
+
+def _frame_ok(cur: Dict[str, Any], x: int, y: int, w: int, h: int) -> bool:
+    return (
+        abs(cur["x"] - x) <= POS_TOL
+        and abs(cur["y"] - y) <= POS_TOL
+        and abs(cur["w"] - w) <= POS_TOL
+        and abs(cur["h"] - h) <= POS_TOL
+    )
+
+
+def verify_and_retry(
+    cfg: Dict[str, Any],
+    actions: List[Tuple[str, int, int, int, int]],
+    since: Optional[float] = None,
+) -> None:
+    """위치를 정한 직후 읽은 값이 아직 이동 중일 수 있습니다.
+    잠시 뒤 실제 배치를 다시 읽어 계획과 다르면 다시 맞춥니다. 창을 앞으로 가져오거나 클릭하지 않습니다."""
+    for attempt, wait in enumerate(VERIFY_DELAYS, 1):
+        time.sleep(wait)
+        wins = verify_list(cfg, since=since)
+        since = time.time()
+        if not wins:
+            return
+        cur: Dict[str, Dict[str, Any]] = {}
+        for w in wins:
+            cur.setdefault(w["name"], w)
+        bad = []
+        for name, x, y, w, h in actions:
+            c = cur.get(name)
+            if c is None:
+                continue  # 그사이 닫힌 창
+            if not _frame_ok(c, x, y, w, h):
+                bad.append((name, x, y, w, h, c))
+        if not bad:
+            if attempt > 1:
+                log(cfg, "verify ok after retry %d" % (attempt - 1))
+            return
+        if cfg.get("verbose"):
+            log(
+                cfg,
+                "verify mismatch #%d: " % attempt
+                + ", ".join(
+                    "%s now %d,%d %dx%d want %d,%d %dx%d" % (n, c["x"], c["y"], c["w"], c["h"], x, y, w, h)
+                    for n, x, y, w, h, c in bad
+                ),
+            )
+        else:
+            log(cfg, "verify mismatch #%d: %d" % (attempt, len(bad)))
+        set_windows([(n, x, y, w, h) for n, x, y, w, h, c in bad], cfg)
+    time.sleep(0.1)
+    wins = verify_list(cfg, since=since) or []
+    cur = {w["name"]: w for w in wins}
+    left = []
+    for n, x, y, w, h in actions:
+        if n in cur and not _frame_ok(cur[n], x, y, w, h):
+            if cfg.get("verbose"):
+                left.append("%s %d,%d %dx%d" % (n, cur[n]["x"], cur[n]["y"], cur[n]["w"], cur[n]["h"]))
+            else:
+                left.append("chat")
+    if left:
+        if cfg.get("verbose"):
+            log(cfg, "verify still off: " + ", ".join(left))
+        else:
+            log(cfg, "verify still off: %d" % len(left))
 
 
 def load_order(cfg: Dict[str, Any]) -> List[str]:
@@ -447,6 +908,35 @@ def resolve_order(rooms: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[str]
     return ordered
 
 
+def top_chat_name(wins: List[Dict[str, Any]]) -> Optional[str]:
+    """앞→뒤 순서 목록에서 맨 앞 채팅방 이름. 목록·사진 보기·팝업은 건너뜁니다."""
+    for w in wins:
+        if is_chat_name(w["name"]):
+            return w["name"]
+    return None
+
+
+def front_is_photo(wins: List[Dict[str, Any]]) -> bool:
+    return bool(wins) and is_photo_viewer_name(wins[0]["name"])
+
+
+def promote_front_overflow(
+    ordered: List[str],
+    wins: List[Dict[str, Any]],
+    max_chats: int,
+) -> Tuple[List[str], Optional[str]]:
+    """뒤에 깔린(overflow) 방을 다시 눌러 맨 앞으로 가져오면 그 방을 가장 최근 자리로 올립니다.
+    이미 보이는 칸 안의 방이면 순서를 바꾸지 않습니다. 사진 보기 창이 맨 앞이면 판단하지 않습니다."""
+    if len(ordered) <= max_chats or front_is_photo(wins):
+        return ordered, None
+    top = top_chat_name(wins)
+    if not top or top not in ordered:
+        return ordered, None
+    if top in ordered[-max_chats:]:
+        return ordered, None
+    return [n for n in ordered if n != top] + [top], top
+
+
 def split_widths(avail: int, n: int) -> List[int]:
     if n <= 0:
         return []
@@ -454,61 +944,6 @@ def split_widths(avail: int, n: int) -> List[int]:
         return [max(1, avail // n)] * n
     base, rem = divmod(avail, n)
     return [base + (1 if i < rem else 0) for i in range(n)]
-
-
-def set_windows(actions: List[Tuple[str, int, int, int, int]]) -> Tuple[int, str, str]:
-    # 한 번의 AppleScript에서 앞 앱을 기억하고, 먼저 맞춘 뒤 실패한 창만 짧게 재시도합니다.
-    lines = [
-        'tell application "System Events"',
-        '  if not (exists process "KakaoTalk") then return "NO_PROCESS"',
-        "  set beforeName to name of first process whose frontmost is true",
-        '  set report to ""',
-        '  tell process "KakaoTalk"',
-    ]
-    for i, (name, x, y, w, h) in enumerate(actions):
-        esc = name.replace("\\", "\\\\").replace('"', '\\"')
-        lines += [
-            "    try",
-            f'      set w{i} to window "{esc}"',
-            f"      set position of w{i} to {{{x}, {y}}}",
-            f"      set size of w{i} to {{{w}, {h}}}",
-            "    on error errMsg",
-            f'      set report to report & "{esc}" & tab & "ERR " & errMsg & linefeed',
-            "    end try",
-        ]
-    lines.append("    delay 0.03")
-    for i, (name, x, y, w, h) in enumerate(actions):
-        esc = name.replace("\\", "\\\\").replace('"', '\\"')
-        lines += [
-            "    try",
-            f"      set p to position of w{i}",
-            f"      set s to size of w{i}",
-            f"      if (item 1 of p) is not {x} or (item 2 of p) is not {y} or (item 1 of s) is not {w} or (item 2 of s) is not {h} then",
-            f"        set position of w{i} to {{{x}, {y}}}",
-            "        delay 0.03",
-            f"        set size of w{i} to {{{w}, {h}}}",
-            "        delay 0.03",
-            f"        set p to position of w{i}",
-            f"        set s to size of w{i}",
-            "      end if",
-            f'      set report to report & "{esc}" & tab & (item 1 of p as string) & "," & (item 2 of p as string) & tab & (item 1 of s as string) & "x" & (item 2 of s as string) & linefeed',
-            "    on error errMsg",
-            f'      if report does not contain "{esc}" & tab & "ERR " then set report to report & "{esc}" & tab & "ERR " & errMsg & linefeed',
-            "    end try",
-        ]
-    lines += [
-        "  end tell",
-        "  set afterName to name of first process whose frontmost is true",
-        '  if beforeName is not "" and afterName is not beforeName then',
-        "    try",
-        "      set frontmost of process beforeName to true",
-        '      set report to report & "RESTORE" & tab & afterName & "->" & beforeName & linefeed',
-        "    end try",
-        "  end if",
-        "  return report",
-        "end tell",
-    ]
-    return run_osa("\n".join(lines), timeout=12)
 
 
 def names_for_log(cfg: Dict[str, Any], items: List[Any]) -> str:
@@ -543,6 +978,18 @@ def write_example_config(cfg: Dict[str, Any]) -> int:
     return 0
 
 
+def collect_windows(cfg: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """위치 판단은 AX 직접 조회를 우선합니다. poller 스냅샷은 조금 늦을 수 있습니다.
+    다른 데스크톱에 있어 System Events가 창을 못 보는 경우(스냅샷이 빈 목록)에는 손대지 않습니다."""
+    wins = ax_list_windows(cfg)
+    snap = read_snapshot(cfg)
+    if wins is not None and snap is not None and not snap.get("wins"):
+        wins = []
+    if wins is None:
+        wins = list_kakao_windows(cfg)
+    return wins
+
+
 def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
     if cfg is None:
         cfg = default_config()
@@ -560,7 +1007,7 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
             print(format_screen(s, cfg))
         return 0
 
-    wins = list_kakao_windows()
+    wins = collect_windows(cfg)
     if wins is None:
         log(cfg, "list err")
         return 2
@@ -572,7 +1019,8 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
         return 0
 
     if not wins:
-        log(cfg, "no KakaoTalk windows")
+        if not QUIET:
+            log(cfg, "no KakaoTalk windows")
         return 0
 
     usable = usable_rect(target, cfg)
@@ -603,7 +1051,14 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
     if off:
         log(cfg, "leave off-display rooms: " + names_for_log(cfg, off))
 
+    prev_order = load_order(cfg)
+    max_chats = int(cfg.get("max_chats") or 3)
+    if max_chats < 1:
+        max_chats = 1
     ordered_names = resolve_order(rooms, cfg)
+    ordered_names, promoted = promote_front_overflow(ordered_names, wins, max_chats)
+    if promoted:
+        log(cfg, "promote re-clicked overflow room: " + names_for_log(cfg, [promoted]))
     rooms_by_name: Dict[str, List[Dict[str, Any]]] = {}
     for w in rooms:
         rooms_by_name.setdefault(w["name"], []).append(w)
@@ -623,9 +1078,6 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
 
     start_x = inner_x + list_w
     avail = inner_right - start_x
-    max_chats = int(cfg.get("max_chats") or 3)
-    if max_chats < 1:
-        max_chats = 1
     slots = split_widths(avail, max_chats)
     visible_rooms = ordered
     overflow: List[Dict[str, Any]] = []
@@ -641,6 +1093,7 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
 
     last_slot_x = start_x + sum(slots[:-1]) if slots else start_x
     last_slot_w = slots[-1] if slots else avail
+    # 넘치는 창은 먼저 옮겨 마지막 칸 뒤에 두고, 보이는 칸을 나중에 올려 가려지지 않게 합니다.
     for i, w in enumerate(overflow):
         ox = last_slot_x + 24 * (i + 1)
         max_x = inner_right - last_slot_w
@@ -679,23 +1132,33 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
         if cur and cur["x"] == ax and cur["y"] == ay and cur["w"] == aw and cur["h"] == ah:
             continue
         pending.append(act)
+    live_prev = set(prev_order)
+    newcomers = [w["name"] for w in ordered if w["name"] not in live_prev] if prev_order else []
+    # 새 창이 열렸거나 뒤에 깔린 방을 끌어올렸으면, 보이는 칸을 넘치는 창 위로 올려 가려지지 않게 합니다.
+    need_raise = bool(promoted) or bool(newcomers)
+    visible_names = [w["name"] for w in visible_rooms]
+
     if not pending:
-        log(cfg, "already tiled " + plan)
-        print(plan)
+        if not QUIET:
+            log(cfg, "already tiled " + plan)
+            print(plan)
+        if need_raise:
+            raise_windows(visible_names, cfg)
         return 0
 
     t0 = time.perf_counter()
-    code, out, err = set_windows(pending)
-    if "RESTORE" in (out or ""):
-        for ln in (out or "").splitlines():
-            if ln.startswith("RESTORE"):
-                log(cfg, "restored frontmost " + ln[len("RESTORE"):].strip())
+    since = time.time()
+    code, out, err = set_windows(pending, cfg)
     if code != 0:
         log(cfg, f"set failed {err} {out}")
         return 2
     ms = (time.perf_counter() - t0) * 1000
     log(cfg, "tiled in %.0fms " % ms + (out.replace("\n", " | ") if (out and cfg.get("verbose")) else plan))
-    print(out or plan) if cfg.get("verbose") else print(plan)
+    verify_and_retry(cfg, actions, since=since)
+    if need_raise:
+        raise_windows(visible_names, cfg)
+    if not QUIET:
+        print(out or plan) if cfg.get("verbose") else print(plan)
     return 0
 
 
