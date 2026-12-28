@@ -7,5 +7,6 @@ venv/
 # 실수로 저장소에 넣지 않도록 같은 이름도 무시합니다.
 tile-order.txt
 left-position.txt
+windows.json
 *.log
 config.json
