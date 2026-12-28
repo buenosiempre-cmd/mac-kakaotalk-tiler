@@ -13,7 +13,7 @@ macOS에서 카카오톡 친구 목록 창을 모니터 맨 왼쪽에, 열린 �
 - Python 3 (macOS의 `/usr/bin/python3` 또는 Homebrew Python)
 - **손쉬운 사용(접근성)** 권한. 창 위치를 읽거나 옮기려면 필요합니다.
 
-추가로 설치할 pip 패키지는 없습니다. 창 조회·이동·검증은 Python `ctypes`로 macOS 손쉬운 사용(Accessibility) API를 직접 호출합니다. 화면 정보와 감시용 창 목록은 `osascript`(JXA)로 다룹니다.
+추가로 설치할 pip 패키지는 없습니다. 창 조회·이동·검증과 감시는 Python `ctypes`로 macOS 손쉬운 사용(Accessibility), CoreGraphics, AppKit을 직접 호출합니다. 화면 기록 권한은 필요하지 않습니다. LaunchAgent처럼 백그라운드에서 CoreGraphics 창 이름이 비어도 PID와 손쉬운 사용 창 제목으로 창을 찾습니다.
 
 ## 설치
 
@@ -25,7 +25,7 @@ cd mac-kakaotalk-tiler
 chmod +x kakao-tile.py kakao-tile-watch.py kakao-tile.sh kakao-tile-watch.sh
 ```
 
-원한다면 원하는 폴더에 이 파일들을 복사해 써도 됩니다. 감시 스크립트는 같은 폴더의 `kakao-names-poller.js`를 함께 사용합니다.
+원한다면 원하는 폴더에 이 파일들을 복사해 써도 됩니다.
 
 ## 손쉬운 사용(접근성) 권한
 
@@ -35,6 +35,7 @@ chmod +x kakao-tile.py kakao-tile-watch.py kakao-tile.sh kakao-tile-watch.sh
    - 단축어 앱으로 실행하면 **단축어**
    - Automator로 실행하면 **Automator** 또는 저장한 앱
    - 스트림덱으로 실행하면 스트림덱 앱
+   - 로그인 항목(LaunchAgent)으로 실행하면 `/usr/bin/python3` 또는 실제로 쓰는 Python
 3. 권한을 켠 뒤 한 번 다시 실행합니다.
 
 처음 실행하면 macOS가 권한을 요청할 수 있습니다. 허용하지 않으면 창 목록을 읽지 못하거나 옮기지 못합니다.
@@ -62,20 +63,22 @@ python3 kakao-tile.py
 기본 동작은 다음과 같습니다.
 
 - 대상 모니터는 **자동 감지**합니다. 카카오톡 친구 목록 창이 있는 모니터, 없으면 채팅창이 가장 많은 모니터, 그것도 없으면 주 모니터를 씁니다.
-- 친구 목록 창은 왼쪽, 채팅창은 그 오른쪽에 최대 3칸입니다.
+- 친구 목록 창은 왼쪽, 채팅창은 그 오른쪽에 최대 3칸입니다. **Slot 1**이 목록 바로 오른쪽(가장 최근 칸)이고, Slot 2, Slot 3이 이어집니다.
 - 채팅창이 3개보다 적어도 폭을 늘리지 않고, 오른쪽은 비워 둡니다.
-- 채팅창이 4개 이상이면 최근에 연 3개만 칸에 두고, 나머지는 마지막 칸에 겹칩니다.
-- 뒤에 겹쳐 있던 채팅창을 다시 눌러 앞으로 가져오면, 그 창을 최근 순서로 올려 보이는 칸에 배치합니다. 이미 보이는 칸 안에서 창을 오갈 때는 순서를 바꾸지 않습니다.
-- 사진 보기 창(`보낸 사람, 2026. 12. 28.` 형식, `프로필 사진`, `님의 사진`, `'s photo`, `앨범`, `Album`)은 채팅창으로 보지 않습니다.
+- 채팅창이 4개 이상이면 최근 3개만 칸에 두고, 나머지는 마지막 칸 뒤에 겹칩니다.
+- 새로 연 채팅창은 Slot 1로 들어갑니다. 여러 창이 한꺼번에 열리면 앞에 있는(활성) 창이 Slot 1입니다.
+- 뒤에 겹쳐 있던 채팅창을 다시 눌러 활성 창이 되면, 그 창을 Slot 1로 올립니다. 이미 보이는 칸 안에서 창을 오갈 때는 칸 순서를 바꾸지 않습니다.
+- **항상 위**로 고정한 채팅창이 있어도, 활성 창은 `AXMainWindow`(없으면 `AXFocusedWindow`)로 판단합니다. 고정 창은 올릴 때 건너뛰어 다른 창의 앞뒤 순서를 가로채지 않게 합니다.
+- 사진 보기 창(`보낸 사람, 2026. 12. 28.` 형식, `프로필 사진`, `님의 사진`, `'s photo`, `앨범`, `Album`)과 친구 목록 창은 채팅 칸으로 보지 않습니다.
 - 다른 모니터에 있는 채팅창은 그대로 둡니다.
 
-채팅창을 열거나 닫을 때마다 자동으로 다시 붙이려면 감시 스크립트를 켭니다. 시작 직후에는 재배치하지 않고, 이후 창 구성이 바뀔 때만 정렬합니다. 뒤에 깔린 채팅창을 다시 누르면 그때도 다시 붙입니다. 끝내려면 `Ctrl+C`를 누릅니다.
+채팅창을 열거나 닫을 때마다 자동으로 다시 붙이려면 감시 스크립트를 켭니다. 시작 직후에는 재배치하지 않고, 이후 창 구성이 바뀔 때만 정렬합니다. 뒤에 깔린 채팅창이 활성 창이 되면 그때도 다시 붙입니다. 끝내려면 `Ctrl+C`를 누릅니다.
 
 ```bash
 python3 kakao-tile-watch.py
 ```
 
-감시 스크립트는 창 이름을 짧게 반복 조회할 때 `osascript`를 매번 새로 띄우지 않습니다. `kakao-names-poller.js`를 오래 떠 있는 프로세스 하나로 두고, 그 출력만 읽습니다. 이렇게 해야 WindowServer 연결 포트가 쌓이지 않습니다.
+감시 스크립트는 0.25초마다 Python에서 직접 창 목록과 활성 창을 읽습니다. 예전에 쓰던 JXA 상주 poller는 사용하지 않습니다.
 
 ## 단축키로 쓰는 법
 
@@ -113,7 +116,7 @@ cp examples/com.example.kakao-tile-watch.plist ~/Library/LaunchAgents/com.exampl
 launchctl load ~/Library/LaunchAgents/com.example.kakao-tile-watch.plist
 ```
 
-중지하려면 `launchctl unload`로 내립니다. 이 저장소는 launchd를 자동으로 설치하지 않습니다.
+중지하려면 `launchctl unload`로 내립니다. 이 저장소는 launchd를 자동으로 설치하지 않습니다. LaunchAgent로 실행할 때도 손쉬운 사용 권한이 필요하며, 화면 기록 권한은 없어도 됩니다.
 
 ## 설정 바꾸는 법
 
@@ -154,9 +157,9 @@ python3 kakao-tile.py --write-example-config
 실행 중 아래 파일이 `~/.config/mac-kakaotalk-tiler/`에 생길 수 있습니다.
 
 - `config.json` — 사용자 설정
-- `tile-order.txt` — 채팅창을 붙인 순서(채팅방 이름이 들어갑니다)
+- `tile-order.txt` — 채팅창 순서. 첫 줄이 Slot 1(목록 바로 오른쪽)이고, 칸 수를 넘는 줄은 마지막 칸 뒤의 겹침 창입니다.
+- `tile-order.format` — 순서 파일 형식 표시(`newest-first`). 예전 순서 파일은 한 번만 뒤집어 최근 창이 Slot 1이 되게 합니다.
 - `left-position.txt` — 마지막 목록 창 위치
-- `windows.json` — 감시 스크립트가 적어 두는 최근 창 목록(채팅방 이름이 들어갑니다)
 - `kakao-tile.log`, `kakao-tile-watch.log` — 실행 기록
 
 `--verbose`를 켜면 로그에 채팅방 이름이 남을 수 있습니다. 이 파일들은 저장소에 올리지 마십시오.

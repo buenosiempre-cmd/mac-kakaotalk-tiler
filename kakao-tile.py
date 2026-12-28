@@ -20,11 +20,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 APP_NAME = "mac-kakaotalk-tiler"
 DEFAULT_DATA_DIR = Path.home() / ".config" / APP_NAME
 DEFAULT_CONFIG_NAME = "config.json"
+ORDER_FORMAT = "newest-first"
 
 MAIN_NAMES = {"카카오톡", "KakaoTalk"}
 # 이모티콘 팔레트·무제 팝업·설정 창은 채팅방이 아님.
@@ -65,9 +66,16 @@ DEFAULTS: Dict[str, Any] = {
 # 감시기의 주기 점검 때는 already tiled 로그를 남기지 않습니다.
 QUIET = False
 
-SNAPSHOT_MAX_AGE = 1.5
 POS_TOL = 2
 VERIFY_DELAYS = (0.05, 0.2, 0.4)
+BOUNDS_TOL = 8
+
+# CoreGraphics window list options
+KCG_WINDOW_LIST_ON_SCREEN_ONLY = 1 << 0
+KCG_WINDOW_LIST_EXCLUDE_DESKTOP = 1 << 4
+KCG_NULL_WINDOW_ID = 0
+KCF_NUMBER_SINT64 = 4
+KCF_STRING_ENCODING_UTF8 = 0x08000100
 
 LIST_SCRIPT = r'''
 tell application "System Events"
@@ -91,7 +99,7 @@ tell application "System Events"
 end tell
 '''
 
-# 단독 실행 등으로 스냅샷이 없을 때만 쓰는 예비 조회. 같은 값을 JXA 일괄 조회로 읽습니다.
+# AX를 쓸 수 없을 때만 쓰는 예비 조회.
 LIST_JXA = r"""
 function run() {
   var se = Application("System Events");
@@ -190,12 +198,12 @@ def order_path(cfg: Dict[str, Any]) -> Path:
     return data_dir_from(cfg) / "tile-order.txt"
 
 
+def format_path(cfg: Dict[str, Any]) -> Path:
+    return data_dir_from(cfg) / "tile-order.format"
+
+
 def pos_path(cfg: Dict[str, Any]) -> Path:
     return data_dir_from(cfg) / "left-position.txt"
-
-
-def snapshot_path(cfg: Dict[str, Any]) -> Path:
-    return data_dir_from(cfg) / "windows.json"
 
 
 def log(cfg: Dict[str, Any], msg: str) -> None:
@@ -316,13 +324,556 @@ def parse_args(argv: Optional[List[str]] = None) -> Dict[str, Any]:
     return cfg
 
 
-def list_screens() -> Optional[List[Dict[str, Any]]]:
+def max_chat_slots(cfg: Dict[str, Any]) -> int:
+    n = int(cfg.get("max_chats") or 3)
+    return n if n >= 1 else 1
+
+
+# ---------------------------------------------------------------------------
+# AppKit / CoreFoundation / Accessibility / CoreGraphics (ctypes)
+# ---------------------------------------------------------------------------
+
+_NATIVE: Dict[str, Any] = {"ok": None}
+_PID: Dict[str, Any] = {"pid": None}
+
+
+def _native_init(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    if _NATIVE["ok"] is not None:
+        return bool(_NATIVE["ok"])
     try:
-        code, out, err = run_osa(SCREENS_SCRIPT, timeout=8, javascript=True)
-    except subprocess.TimeoutExpired:
+        import ctypes
+        import ctypes.util
+
+        cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation") or "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        axs = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        cg = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        )
+
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        cf.CFRelease.restype = None
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRetain.restype = ctypes.c_void_p
+        cf.CFRetain.argtypes = [ctypes.c_void_p]
+
+        axs.AXUIElementCreateApplication.restype = ctypes.c_void_p
+        axs.AXUIElementCreateApplication.argtypes = [ctypes.c_int]
+        axs.AXUIElementCopyAttributeValue.restype = ctypes.c_int
+        axs.AXUIElementCopyAttributeValue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        axs.AXUIElementSetAttributeValue.restype = ctypes.c_int
+        axs.AXUIElementSetAttributeValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        axs.AXValueGetValue.restype = ctypes.c_bool
+        axs.AXValueGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        axs.AXValueCreate.restype = ctypes.c_void_p
+        axs.AXValueCreate.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        axs.AXUIElementPerformAction.restype = ctypes.c_int
+        axs.AXUIElementPerformAction.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        axs.AXUIElementSetMessagingTimeout.restype = ctypes.c_int
+        axs.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
+
+        cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
+        cg.CGGetActiveDisplayList.restype = ctypes.c_int32
+
+        class CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        class CGSize(ctypes.Structure):
+            _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+        class CGRect(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+        cg.CGRectMakeWithDictionaryRepresentation.argtypes = [ctypes.c_void_p, ctypes.POINTER(CGRect)]
+
+        _NATIVE.update(ctypes=ctypes, cf=cf, axs=axs, cg=cg, CGPoint=CGPoint, CGSize=CGSize, CGRect=CGRect)
+        _NATIVE["ok"] = True
+        _objc_init()
+    except Exception as e:
+        if cfg is not None:
+            log(cfg, f"native init fail {e}")
+        _NATIVE["ok"] = False
+    return bool(_NATIVE["ok"])
+
+
+def _objc_init() -> bool:
+    if _NATIVE.get("objc_ok") is not None:
+        return bool(_NATIVE.get("objc_ok"))
+    try:
+        import ctypes
+        import ctypes.util
+
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc") or "/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        _NATIVE["objc"] = objc
+        _NATIVE["objc_ok"] = True
+    except Exception:
+        _NATIVE["objc_ok"] = False
+    return bool(_NATIVE.get("objc_ok"))
+
+
+def _sel(name: str):
+    return _NATIVE["objc"].sel_registerName(name.encode("utf8"))
+
+
+def _cls(name: str):
+    return _NATIVE["objc"].objc_getClass(name.encode("utf8"))
+
+
+def _msg(obj, sel_name: str, *args, restype=None, argtypes=None):
+    ctypes = _NATIVE["ctypes"]
+    objc = _NATIVE["objc"]
+    if restype is None:
+        restype = ctypes.c_void_p
+    send = objc.objc_msgSend
+    send.restype = restype
+    send.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + (list(argtypes) if argtypes else [])
+    return send(obj, _sel(sel_name), *args)
+
+
+def _nsstring(ns) -> str:
+    if not ns:
+        return ""
+    ctypes = _NATIVE["ctypes"]
+    utf8 = _msg(ns, "UTF8String", restype=ctypes.c_void_p)
+    if not utf8:
+        return ""
+    return ctypes.cast(utf8, ctypes.c_char_p).value.decode("utf8", "replace")
+
+
+def _cf_release(ref) -> None:
+    if ref:
+        try:
+            _NATIVE["cf"].CFRelease(ref)
+        except Exception:
+            pass
+
+
+def _cf_str(s: str):
+    return _NATIVE["cf"].CFStringCreateWithCString(None, s.encode("utf8"), KCF_STRING_ENCODING_UTF8)
+
+
+def _cf_to_str(ref) -> str:
+    if not ref:
+        return ""
+    buf = _NATIVE["ctypes"].create_string_buffer(1024)
+    if _NATIVE["cf"].CFStringGetCString(ref, buf, 1024, KCF_STRING_ENCODING_UTF8):
+        return buf.value.decode("utf8", "replace")
+    return ""
+
+
+def _cf_to_int(ref) -> Optional[int]:
+    if not ref:
         return None
-    if code != 0:
+    ctypes = _NATIVE["ctypes"]
+    val = ctypes.c_longlong(0)
+    if _NATIVE["cf"].CFNumberGetValue(ref, KCF_NUMBER_SINT64, ctypes.byref(val)):
+        return int(val.value)
+    return None
+
+
+def pid_alive(pid: Optional[int]) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _pid_from_appkit() -> Optional[int]:
+    if not _objc_init():
         return None
+    try:
+        ctypes = _NATIVE["ctypes"]
+        ws_cls = _cls("NSWorkspace")
+        ws = _msg(ws_cls, "sharedWorkspace")
+        apps = _msg(ws, "runningApplications")
+        if not apps:
+            return None
+        count = int(_msg(apps, "count", restype=ctypes.c_ulong) or 0)
+        for i in range(count):
+            app = _msg(apps, "objectAtIndex:", i, restype=ctypes.c_void_p, argtypes=[ctypes.c_ulong])
+            if not app:
+                continue
+            name = _nsstring(_msg(app, "localizedName"))
+            bundle = _nsstring(_msg(app, "bundleIdentifier"))
+            if name in MAIN_NAMES or name == "KakaoTalk" or bundle == "com.kakao.KakaoTalkMac":
+                pid = int(_msg(app, "processIdentifier", restype=ctypes.c_int) or 0)
+                if pid:
+                    return pid
+    except Exception:
+        return None
+    return None
+
+
+def _pid_from_pgrep() -> Optional[int]:
+    try:
+        out = subprocess.run(
+            ["/usr/bin/pgrep", "-x", "KakaoTalk"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout.split()
+        if out:
+            return int(out[0])
+    except Exception:
+        return None
+    return None
+
+
+def kakao_pid(cfg: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """카카오톡 PID를 캐시합니다. 살아 있으면 pgrep을 다시 띄우지 않습니다."""
+    cached = _PID.get("pid")
+    if pid_alive(cached):
+        return int(cached)
+    _PID["pid"] = None
+    if not _native_init(cfg) and not _objc_init():
+        pid = _pid_from_pgrep()
+        _PID["pid"] = pid
+        return pid
+    pid = _pid_from_appkit() or _pid_from_pgrep()
+    _PID["pid"] = pid
+    return pid
+
+
+def _ax_attr(el, name: str):
+    ctypes = _NATIVE["ctypes"]
+    out = ctypes.c_void_p()
+    key = _cf_str(name)
+    try:
+        if _NATIVE["axs"].AXUIElementCopyAttributeValue(el, key, ctypes.byref(out)) != 0:
+            return None
+        return out
+    finally:
+        _cf_release(key)
+
+
+def _ax_title(w) -> str:
+    v = _ax_attr(w, "AXTitle")
+    try:
+        return _cf_to_str(v)
+    finally:
+        _cf_release(v)
+
+
+def _ax_app(cfg: Optional[Dict[str, Any]] = None):
+    if not _native_init(cfg):
+        return None
+    pid = kakao_pid(cfg)
+    if not pid:
+        return None
+    app = _NATIVE["axs"].AXUIElementCreateApplication(int(pid))
+    if app:
+        _NATIVE["axs"].AXUIElementSetMessagingTimeout(app, 2.0)
+    return app
+
+
+def _ax_window_elements(cfg: Optional[Dict[str, Any]] = None):
+    """카톡 AX 창 요소(앞→뒤). 실패하면 None. 호출 측에서 각 요소를 CFRelease 해야 합니다."""
+    app = _ax_app(cfg)
+    if app is None:
+        if kakao_pid(cfg) is None and _native_init(cfg):
+            return []
+        return None
+    arr = _ax_attr(app, "AXWindows")
+    _cf_release(app)
+    if not arr:
+        return []
+    cf = _NATIVE["cf"]
+    wins = []
+    try:
+        for i in range(cf.CFArrayGetCount(arr)):
+            el = cf.CFArrayGetValueAtIndex(arr, i)
+            if el:
+                cf.CFRetain(el)
+                wins.append(el)
+    finally:
+        _cf_release(arr)
+    return wins
+
+
+def _release_els(els) -> None:
+    if not els:
+        return
+    for el in els:
+        _cf_release(el)
+
+
+def _ax_frame(el) -> Optional[Tuple[int, int, int, int]]:
+    ctypes = _NATIVE["ctypes"]
+    pv = _ax_attr(el, "AXPosition")
+    sv = _ax_attr(el, "AXSize")
+    try:
+        if not pv or not sv:
+            return None
+        p = _NATIVE["CGPoint"]()
+        s = _NATIVE["CGSize"]()
+        _NATIVE["axs"].AXValueGetValue(pv, 1, ctypes.byref(p))
+        _NATIVE["axs"].AXValueGetValue(sv, 2, ctypes.byref(s))
+        return int(round(p.x)), int(round(p.y)), int(round(s.w)), int(round(s.h))
+    finally:
+        _cf_release(pv)
+        _cf_release(sv)
+
+
+def _ax_minimized(el) -> bool:
+    mv = _ax_attr(el, "AXMinimized")
+    try:
+        return bool(mv) and bool(_NATIVE["cf"].CFBooleanGetValue(mv))
+    finally:
+        _cf_release(mv)
+
+
+def _cg_const(name: str):
+    ctypes = _NATIVE["ctypes"]
+    return ctypes.c_void_p.in_dll(_NATIVE["cg"], name)
+
+
+def cg_kakao_windows(
+    pid: Optional[int] = None,
+    raw: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """화면 위 카카오톡 CG 창. 이름이 비어도 PID/owner로 남깁니다."""
+    if raw is None:
+        raw = list_cg_windows()
+    if pid is None:
+        pid = kakao_pid()
+    return filter_cg_windows(raw or [], pid)
+
+
+def list_cg_windows() -> List[Dict[str, Any]]:
+    if not _native_init():
+        return []
+    ctypes = _NATIVE["ctypes"]
+    opts = KCG_WINDOW_LIST_ON_SCREEN_ONLY | KCG_WINDOW_LIST_EXCLUDE_DESKTOP
+    arr = _NATIVE["cg"].CGWindowListCopyWindowInfo(opts, KCG_NULL_WINDOW_ID)
+    if not arr:
+        return []
+    cf = _NATIVE["cf"]
+    out: List[Dict[str, Any]] = []
+    try:
+        owner_pid_k = _cg_const("kCGWindowOwnerPID")
+        name_k = _cg_const("kCGWindowName")
+        owner_k = _cg_const("kCGWindowOwnerName")
+        layer_k = _cg_const("kCGWindowLayer")
+        bounds_k = _cg_const("kCGWindowBounds")
+        number_k = _cg_const("kCGWindowNumber")
+        for i in range(cf.CFArrayGetCount(arr)):
+            d = cf.CFArrayGetValueAtIndex(arr, i)
+            if not d:
+                continue
+            pid = _cf_to_int(cf.CFDictionaryGetValue(d, owner_pid_k))
+            layer = _cf_to_int(cf.CFDictionaryGetValue(d, layer_k))
+            number = _cf_to_int(cf.CFDictionaryGetValue(d, number_k))
+            name = _cf_to_str(cf.CFDictionaryGetValue(d, name_k))
+            owner = _cf_to_str(cf.CFDictionaryGetValue(d, owner_k))
+            x = y = w = h = 0
+            bounds = cf.CFDictionaryGetValue(d, bounds_k)
+            if bounds:
+                rect = _NATIVE["CGRect"]()
+                if _NATIVE["cg"].CGRectMakeWithDictionaryRepresentation(bounds, ctypes.byref(rect)):
+                    x, y, w, h = int(round(rect.x)), int(round(rect.y)), int(round(rect.w)), int(round(rect.h))
+            out.append(
+                dict(
+                    pid=pid,
+                    name=name or "",
+                    owner=owner or "",
+                    layer=int(layer or 0),
+                    number=number,
+                    x=x,
+                    y=y,
+                    w=w,
+                    h=h,
+                )
+            )
+    finally:
+        _cf_release(arr)
+    return out
+
+
+def filter_cg_windows(raw: Sequence[Dict[str, Any]], pid: Optional[int]) -> List[Dict[str, Any]]:
+    """PID(또는 owner 이름)로 카카오톡 창만 남깁니다. 빈 kCGWindowName은 버리지 않습니다."""
+    out: List[Dict[str, Any]] = []
+    for w in raw:
+        owner = str(w.get("owner") or "")
+        wpid = w.get("pid")
+        pid_ok = pid is not None and wpid is not None and int(wpid) == int(pid)
+        owner_ok = owner in MAIN_NAMES or owner == "KakaoTalk"
+        if not pid_ok and not owner_ok:
+            continue
+        # launchd 백그라운드에서는 kCGWindowName이 비어 있을 수 있습니다.
+        # 빈 이름으로 창을 걸러 내지 않습니다.
+        out.append(dict(w))
+    return out
+
+
+def cg_names_all_empty(cg_wins: Sequence[Dict[str, Any]]) -> bool:
+    if not cg_wins:
+        return True
+    return all(not str(w.get("name") or "").strip() for w in cg_wins)
+
+
+def _bounds_close(a: Dict[str, Any], b: Dict[str, Any], tol: int = BOUNDS_TOL) -> bool:
+    return (
+        abs(int(a.get("x") or 0) - int(b.get("x") or 0)) <= tol
+        and abs(int(a.get("y") or 0) - int(b.get("y") or 0)) <= tol
+        and abs(int(a.get("w") or 0) - int(b.get("w") or 0)) <= tol
+        and abs(int(a.get("h") or 0) - int(b.get("h") or 0)) <= tol
+    )
+
+
+def match_cg_window(
+    ax_win: Dict[str, Any],
+    cg_wins: Sequence[Dict[str, Any]],
+    used: Optional[Set[int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """AX 창에 대응하는 CG 창. 이름이 있으면 이름으로, 비어 있으면 위치로 맞춥니다."""
+    used = used if used is not None else set()
+    names_empty = cg_names_all_empty(cg_wins)
+    ax_name = str(ax_win.get("name") or "").strip()
+    if not names_empty and ax_name:
+        for i, cg in enumerate(cg_wins):
+            if i in used:
+                continue
+            if str(cg.get("name") or "").strip() == ax_name and _bounds_close(ax_win, cg):
+                used.add(i)
+                return cg
+        for i, cg in enumerate(cg_wins):
+            if i in used:
+                continue
+            if str(cg.get("name") or "").strip() == ax_name:
+                used.add(i)
+                return cg
+    for i, cg in enumerate(cg_wins):
+        if i in used:
+            continue
+        if _bounds_close(ax_win, cg):
+            used.add(i)
+            return cg
+    return None
+
+
+def annotate_floating(
+    ax_wins: List[Dict[str, Any]],
+    cg_wins: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    cg_wins = list(cg_wins) if cg_wins is not None else cg_kakao_windows()
+    used: Set[int] = set()
+    out = []
+    for w in ax_wins:
+        item = dict(w)
+        cg = match_cg_window(item, cg_wins, used)
+        layer = int(cg.get("layer") or 0) if cg else 0
+        item["layer"] = layer
+        item["floating"] = layer != 0
+        out.append(item)
+    return out
+
+
+def floating_names(wins: Sequence[Dict[str, Any]]) -> Set[str]:
+    return {w["name"] for w in wins if w.get("floating") and w.get("name")}
+
+
+def ax_list_windows(cfg: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+    """검증용 빠른 창 목록(AX 직접 조회). System Events와 같은 규칙으로 거릅니다. 실패하면 None."""
+    els = _ax_window_elements(cfg)
+    if els is None:
+        return None
+    out: List[Dict[str, Any]] = []
+    try:
+        for i, el in enumerate(els):
+            name = _ax_title(el).strip()
+            if not name or name == "missing value":
+                continue
+            frame = _ax_frame(el)
+            if not frame:
+                continue
+            x, y, w, h = frame
+            if _ax_minimized(el) or w < MIN_WINDOW or h < MIN_WINDOW:
+                continue
+            out.append(dict(name=name, x=x, y=y, w=w, h=h, idx=i + 1))
+    finally:
+        _release_els(els)
+    return annotate_floating(out)
+
+
+def _ax_named_window_title(app, attr: str) -> str:
+    el = _ax_attr(app, attr)
+    try:
+        if not el:
+            return ""
+        return _ax_title(el).strip()
+    finally:
+        _cf_release(el)
+
+
+def resolve_active_chat(
+    main_name: Optional[str],
+    focused_name: Optional[str],
+    wins: Sequence[Dict[str, Any]],
+) -> Optional[str]:
+    """활성 채팅창. AXMainWindow → AXFocusedWindow → AXWindows의 첫 비고정 채팅창."""
+    for candidate in (main_name, focused_name):
+        name = (candidate or "").strip()
+        if not name:
+            continue
+        if is_photo_viewer_name(name) or name in MAIN_NAMES or name in IGNORE_NAMES:
+            continue
+        if is_chat_name(name):
+            return name
+    for w in wins:
+        name = str(w.get("name") or "").strip()
+        if w.get("floating"):
+            continue
+        if is_chat_name(name):
+            return name
+    return None
+
+
+def active_chat_name(
+    cfg: Optional[Dict[str, Any]] = None,
+    wins: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Optional[str]:
+    wins = list(wins) if wins is not None else (ax_list_windows(cfg) or [])
+    main_name = focused_name = ""
+    app = _ax_app(cfg)
+    if app:
+        try:
+            main_name = _ax_named_window_title(app, "AXMainWindow")
+            focused_name = _ax_named_window_title(app, "AXFocusedWindow")
+        finally:
+            _cf_release(app)
+    return resolve_active_chat(main_name, focused_name, wins)
+
+
+def _parse_screens_lines(out: str) -> List[Dict[str, Any]]:
     screens: List[Dict[str, Any]] = []
     for line in (out or "").splitlines():
         p = line.split("\t")
@@ -349,6 +900,170 @@ def list_screens() -> Optional[List[Dict[str, Any]]]:
         except ValueError:
             continue
     return screens
+
+
+def _nsrect(obj, sel_name: str):
+    ctypes = _NATIVE["ctypes"]
+
+    class NSPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    class NSSize(ctypes.Structure):
+        _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+    class NSRect(ctypes.Structure):
+        _fields_ = [("origin", NSPoint), ("size", NSSize)]
+
+    return _msg(obj, sel_name, restype=NSRect)
+
+
+def list_screens_appkit() -> Optional[List[Dict[str, Any]]]:
+    if not _native_init() or not _objc_init():
+        return None
+    try:
+        ctypes = _NATIVE["ctypes"]
+        ns_cls = _cls("NSScreen")
+        screens_arr = _msg(ns_cls, "screens")
+        if not screens_arr:
+            return None
+        count = int(_msg(screens_arr, "count", restype=ctypes.c_ulong) or 0)
+        if count <= 0:
+            return []
+        primary = _msg(screens_arr, "objectAtIndex:", 0, restype=ctypes.c_void_p, argtypes=[ctypes.c_ulong])
+        pf = _nsrect(primary, "frame")
+        primary_max_y = pf.origin.y + pf.size.height
+        main = _msg(ns_cls, "mainScreen")
+        out: List[Dict[str, Any]] = []
+        for i in range(count):
+            s = _msg(screens_arr, "objectAtIndex:", i, restype=ctypes.c_void_p, argtypes=[ctypes.c_ulong])
+            f = _nsrect(s, "frame")
+            v = _nsrect(s, "visibleFrame")
+            name = _nsstring(_msg(s, "localizedName")) or f"Screen {i}"
+            ax_y = primary_max_y - (f.origin.y + f.size.height)
+            ax_vis_y = primary_max_y - (v.origin.y + v.size.height)
+            is_main = False
+            try:
+                is_main = bool(
+                    _msg(
+                        s,
+                        "isEqual:",
+                        main,
+                        restype=ctypes.c_bool,
+                        argtypes=[ctypes.c_void_p],
+                    )
+                )
+            except Exception:
+                is_main = False
+            out.append(
+                dict(
+                    name=name,
+                    x=float(f.origin.x),
+                    y=float(f.origin.y),
+                    w=float(f.size.width),
+                    h=float(f.size.height),
+                    ax_y=float(ax_y),
+                    vis_x=float(v.origin.x),
+                    vis_y=float(ax_vis_y),
+                    vis_w=float(v.size.width),
+                    vis_h=float(v.size.height),
+                    is_primary=(i == 0),
+                    is_main=is_main,
+                    index=i,
+                )
+            )
+        return out
+    except Exception:
+        return None
+
+
+def list_screens_cg() -> Optional[List[Dict[str, Any]]]:
+    """이름 없이라도 디스플레이 존재·크기를 확인할 때 씁니다."""
+    if not _native_init():
+        return None
+    try:
+        ctypes = _NATIVE["ctypes"]
+        max_n = 16
+        ids = (ctypes.c_uint32 * max_n)()
+        count = ctypes.c_uint32(0)
+        _NATIVE["cg"].CGGetActiveDisplayList.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        err = _NATIVE["cg"].CGGetActiveDisplayList(max_n, ids, ctypes.byref(count))
+        if err != 0:
+            return None
+        _NATIVE["cg"].CGDisplayBounds.restype = _NATIVE["CGRect"]
+        _NATIVE["cg"].CGDisplayBounds.argtypes = [ctypes.c_uint32]
+        main_id = None
+        try:
+            _NATIVE["cg"].CGMainDisplayID.restype = ctypes.c_uint32
+            main_id = int(_NATIVE["cg"].CGMainDisplayID())
+        except Exception:
+            main_id = None
+        screens = []
+        for i in range(int(count.value)):
+            did = int(ids[i])
+            b = _NATIVE["cg"].CGDisplayBounds(did)
+            screens.append(
+                dict(
+                    name=f"Screen {i}",
+                    x=float(b.x),
+                    y=float(b.y),
+                    w=float(b.w),
+                    h=float(b.h),
+                    ax_y=float(b.y),
+                    vis_x=float(b.x),
+                    vis_y=float(b.y),
+                    vis_w=float(b.w),
+                    vis_h=float(b.h),
+                    is_primary=(i == 0),
+                    is_main=(main_id is not None and did == main_id),
+                    index=i,
+                )
+            )
+        return screens
+    except Exception:
+        return None
+
+
+def list_screens() -> Optional[List[Dict[str, Any]]]:
+    screens = list_screens_appkit()
+    if screens:
+        return screens
+    try:
+        code, out, err = run_osa(SCREENS_SCRIPT, timeout=8, javascript=True)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        code, out = 1, ""
+    if code == 0:
+        parsed = _parse_screens_lines(out)
+        if parsed:
+            return parsed
+    return list_screens_cg() or screens
+
+
+def display_present(cfg: Dict[str, Any]) -> bool:
+    """지정한 모니터가 있을 때만 True. 자동 감지 모드에서는 모니터가 하나라도 있으면 True."""
+    wanted = (cfg.get("display") or "").strip().lower()
+    idx = cfg.get("_display_index")
+    screens = list_screens_appkit()
+    if screens is None:
+        screens = list_screens_cg()
+    if not screens:
+        screens = list_screens()
+    if not screens:
+        return False
+    if idx is not None:
+        return any(s["index"] == idx for s in screens)
+    if wanted:
+        named = [s for s in screens if wanted in str(s.get("name") or "").lower()]
+        if named:
+            return True
+        # CG 예비 경로는 이름이 Screen N 이라 이름 매칭이 안 될 수 있습니다.
+        if all(str(s.get("name") or "").startswith("Screen ") for s in screens):
+            return True
+        return False
+    return True
 
 
 def usable_rect(screen: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, int]:
@@ -434,12 +1149,11 @@ def format_screen(s: Dict[str, Any], cfg: Dict[str, Any]) -> str:
 
 
 def _records_to_wins(records: List[Any]) -> List[Dict[str, Any]]:
-    """poller 기록(앞→뒤 순서)을 기존 목록 형식으로 바꿉니다. idx는 창 순번(1부터)."""
     wins: List[Dict[str, Any]] = []
     for i, rec in enumerate(records):
         if not isinstance(rec, dict):
             continue
-        name = str(rec.get("n") or "").strip()
+        name = str(rec.get("n") or rec.get("name") or "").strip()
         if not name or name == "missing value":
             continue
         if "x" not in rec or "w" not in rec:
@@ -454,29 +1168,11 @@ def _records_to_wins(records: List[Any]) -> List[Dict[str, Any]]:
     return wins
 
 
-def read_snapshot(
-    cfg: Dict[str, Any],
-    after: Optional[float] = None,
-    max_age: float = SNAPSHOT_MAX_AGE,
-) -> Optional[Dict[str, Any]]:
-    """감시기가 적은 최신 창 목록. after(벽시계)보다 나중에 받은 값이어야 하고, 오래됐으면 None."""
-    path = snapshot_path(cfg)
-    try:
-        data = json.loads(path.read_text(encoding="utf8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    t = float(data.get("t") or 0)
-    if time.time() - t > max_age:
-        return None
-    if after is not None and t < after:
-        return None
-    return data
-
-
 def _list_osa(cfg: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
-    code, out, err = run_osa(LIST_SCRIPT)
+    try:
+        code, out, err = run_osa(LIST_SCRIPT)
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
     if code != 0:
         return None
     if out == "NO_PROCESS":
@@ -526,139 +1222,14 @@ def _list_direct(cfg: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
     return _records_to_wins(records)
 
 
-def list_kakao_windows(
-    cfg: Optional[Dict[str, Any]] = None,
-    after: Optional[float] = None,
-    wait: float = 0.9,
-) -> Optional[List[Dict[str, Any]]]:
-    """카톡 창 목록(앞→뒤 순서). 상주 poller 스냅샷을 우선 쓰고, 없으면 한 번만 직접 조회합니다."""
+def list_kakao_windows(cfg: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+    """카톡 창 목록(앞→뒤 순서). AX를 우선 쓰고, 없으면 예비 조회를 한 번 합니다."""
     if cfg is None:
         cfg = default_config()
-    deadline = time.perf_counter() + (wait if after is not None else 0)
-    while True:
-        snap = read_snapshot(cfg, after=after)
-        if snap is not None:
-            if snap.get("state") == "NO_PROCESS":
-                return []
-            recs = snap.get("wins")
-            if isinstance(recs, list) and all(
-                ("x" in r) or not str(r.get("n") or "").strip() for r in recs if isinstance(r, dict)
-            ):
-                return _records_to_wins(recs)
-            break
-        if after is None or time.perf_counter() >= deadline:
-            break
-        time.sleep(0.04)
+    wins = ax_list_windows(cfg)
+    if wins is not None:
+        return wins
     return _list_direct(cfg)
-
-
-# AppleScript / System Events로 창마다 이름·위치·크기를 읽으면 목록 조회와 이동이 느립니다.
-# 같은 접근성(AX) API를 파이썬 ctypes로 직접 부르면 창 조회·이동·검증이 훨씬 빠릅니다.
-# 새 프로세스를 띄우지 않으므로 WindowServer 포트 누수 위험도 없습니다. 이름으로 창을 찾습니다.
-_AX: Dict[str, Any] = {"ok": None}
-
-
-def _ax_init(cfg: Optional[Dict[str, Any]] = None) -> bool:
-    if _AX["ok"] is not None:
-        return bool(_AX["ok"])
-    try:
-        import ctypes
-        import ctypes.util
-
-        cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
-        axs = ctypes.cdll.LoadLibrary(
-            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
-        )
-        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
-        cf.CFStringGetCString.restype = ctypes.c_bool
-        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
-        cf.CFArrayGetCount.restype = ctypes.c_long
-        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
-        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
-        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
-        cf.CFBooleanGetValue.restype = ctypes.c_bool
-        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
-        axs.AXUIElementCreateApplication.restype = ctypes.c_void_p
-        axs.AXUIElementCreateApplication.argtypes = [ctypes.c_int]
-        axs.AXUIElementCopyAttributeValue.restype = ctypes.c_int
-        axs.AXUIElementCopyAttributeValue.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        axs.AXUIElementSetAttributeValue.restype = ctypes.c_int
-        axs.AXUIElementSetAttributeValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        axs.AXValueGetValue.restype = ctypes.c_bool
-        axs.AXValueGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        axs.AXValueCreate.restype = ctypes.c_void_p
-        axs.AXValueCreate.argtypes = [ctypes.c_int, ctypes.c_void_p]
-        axs.AXUIElementPerformAction.restype = ctypes.c_int
-        axs.AXUIElementPerformAction.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        axs.AXUIElementSetMessagingTimeout.restype = ctypes.c_int
-        axs.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
-
-        class CGPoint(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
-
-        class CGSize(ctypes.Structure):
-            _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
-
-        _AX.update(ctypes=ctypes, cf=cf, axs=axs, CGPoint=CGPoint, CGSize=CGSize)
-        _AX["ok"] = True
-    except Exception as e:
-        if cfg is not None:
-            log(cfg, f"ax init fail {e}")
-        _AX["ok"] = False
-    return bool(_AX["ok"])
-
-
-def _ax_str(s: str):
-    return _AX["cf"].CFStringCreateWithCString(None, s.encode("utf8"), 0x08000100)
-
-
-def _ax_attr(el, name: str):
-    ctypes = _AX["ctypes"]
-    out = ctypes.c_void_p()
-    if _AX["axs"].AXUIElementCopyAttributeValue(el, _ax_str(name), ctypes.byref(out)) != 0:
-        return None
-    return out
-
-
-def _ax_title(w) -> str:
-    v = _ax_attr(w, "AXTitle")
-    if not v:
-        return ""
-    buf = _AX["ctypes"].create_string_buffer(1024)
-    if _AX["cf"].CFStringGetCString(v, buf, 1024, 0x08000100):
-        return buf.value.decode("utf8", "replace")
-    return ""
-
-
-def _ax_windows(cfg: Optional[Dict[str, Any]] = None):
-    """카톡 AX 창 목록(앞→뒤). 실패하면 None."""
-    if not _ax_init(cfg):
-        return None
-    try:
-        pid_txt = subprocess.run(
-            ["/usr/bin/pgrep", "-x", "KakaoTalk"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        ).stdout.split()
-        if not pid_txt:
-            return []
-        app = _AX["axs"].AXUIElementCreateApplication(int(pid_txt[0]))
-        _AX["axs"].AXUIElementSetMessagingTimeout(app, 2.0)
-        arr = _ax_attr(app, "AXWindows")
-        if not arr:
-            return []
-        cf = _AX["cf"]
-        return [cf.CFArrayGetValueAtIndex(arr, i) for i in range(cf.CFArrayGetCount(arr))]
-    except Exception as e:
-        if cfg is not None:
-            log(cfg, f"ax windows fail {e}")
-        return None
 
 
 def _ax_find(wins, name: str):
@@ -666,34 +1237,6 @@ def _ax_find(wins, name: str):
         if _ax_title(w) == name:
             return w
     return None
-
-
-def ax_list_windows(cfg: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
-    """검증용 빠른 창 목록(AX 직접 조회). System Events와 같은 규칙으로 거릅니다. 실패하면 None."""
-    wins = _ax_windows(cfg)
-    if wins is None:
-        return None
-    ctypes = _AX["ctypes"]
-    out: List[Dict[str, Any]] = []
-    for i, el in enumerate(wins):
-        name = _ax_title(el).strip()
-        if not name or name == "missing value":
-            continue
-        pv = _ax_attr(el, "AXPosition")
-        sv = _ax_attr(el, "AXSize")
-        if not pv or not sv:
-            continue
-        p = _AX["CGPoint"]()
-        s = _AX["CGSize"]()
-        _AX["axs"].AXValueGetValue(pv, 1, ctypes.byref(p))
-        _AX["axs"].AXValueGetValue(sv, 2, ctypes.byref(s))
-        mv = _ax_attr(el, "AXMinimized")
-        minimized = bool(mv) and bool(_AX["cf"].CFBooleanGetValue(mv))
-        w, h = int(round(s.w)), int(round(s.h))
-        if minimized or w < MIN_WINDOW or h < MIN_WINDOW:
-            continue
-        out.append(dict(name=name, x=int(round(p.x)), y=int(round(p.y)), w=w, h=h, idx=i + 1))
-    return out
 
 
 def set_windows_osa(actions: List[Tuple[str, int, int, int, int]]) -> Tuple[int, str, str]:
@@ -736,32 +1279,59 @@ def set_windows(
 ) -> Tuple[int, str, str]:
     """창 위치·크기만 바꿉니다. 창을 앞으로 가져오거나 앱을 활성화하지 않고,
     이전 앱으로 포커스를 되돌리지도 않습니다."""
-    wins = _ax_windows(cfg)
-    if wins is None:
+    els = _ax_window_elements(cfg)
+    if els is None:
         return set_windows_osa(actions)
-    if not wins:
+    if not els:
         return 0, "NO_PROCESS", ""
-    ctypes = _AX["ctypes"]
+    ctypes = _NATIVE["ctypes"]
     report = []
-    for act in actions:
-        name, x, y, w, h = act[:5]
-        el = _ax_find(wins, name)
-        if el is None:
-            report.append(f"{name}\tERR window not found")
-            continue
-        pt = _AX["CGPoint"](float(x), float(y))
-        sz = _AX["CGSize"](float(w), float(h))
-        e1 = _AX["axs"].AXUIElementSetAttributeValue(
-            el, _ax_str("AXPosition"), _AX["axs"].AXValueCreate(1, ctypes.byref(pt))
-        )
-        e2 = _AX["axs"].AXUIElementSetAttributeValue(
-            el, _ax_str("AXSize"), _AX["axs"].AXValueCreate(2, ctypes.byref(sz))
-        )
-        if e1 != 0 or e2 != 0:
-            report.append(f"{name}\tERR ax {e1}/{e2}")
-        else:
-            report.append(f"{name}\tok")
+    try:
+        for act in actions:
+            name, x, y, w, h = act[:5]
+            el = _ax_find(els, name)
+            if el is None:
+                report.append(f"{name}\tERR window not found")
+                continue
+            pt = _NATIVE["CGPoint"](float(x), float(y))
+            sz = _NATIVE["CGSize"](float(w), float(h))
+            pos_val = _NATIVE["axs"].AXValueCreate(1, ctypes.byref(pt))
+            size_val = _NATIVE["axs"].AXValueCreate(2, ctypes.byref(sz))
+            pos_key = _cf_str("AXPosition")
+            size_key = _cf_str("AXSize")
+            try:
+                e1 = _NATIVE["axs"].AXUIElementSetAttributeValue(el, pos_key, pos_val)
+                e2 = _NATIVE["axs"].AXUIElementSetAttributeValue(el, size_key, size_val)
+            finally:
+                _cf_release(pos_key)
+                _cf_release(size_key)
+                _cf_release(pos_val)
+                _cf_release(size_val)
+            if e1 != 0 or e2 != 0:
+                report.append(f"{name}\tERR ax {e1}/{e2}")
+            else:
+                report.append(f"{name}\tok")
+    finally:
+        _release_els(els)
     return 0, "\n".join(report), ""
+
+
+def raise_order(
+    overflow_names: Sequence[str],
+    visible_names: Sequence[str],
+    floating: Optional[Set[str]] = None,
+) -> List[str]:
+    """넘치는 창을 먼저 올리고, 보이는 칸은 오른쪽부터 Slot 1 쪽으로 올립니다.
+    항상 위 고정 창은 건너뛰어 z-order를 가로채지 않게 합니다."""
+    skip = floating or set()
+    names: List[str] = []
+    for n in overflow_names:
+        if n and n not in skip:
+            names.append(n)
+    for n in reversed(list(visible_names)):
+        if n and n not in skip:
+            names.append(n)
+    return names
 
 
 def raise_windows(names_in_order: List[str], cfg: Optional[Dict[str, Any]] = None) -> None:
@@ -769,16 +1339,21 @@ def raise_windows(names_in_order: List[str], cfg: Optional[Dict[str, Any]] = Non
     앱 활성화·클릭·입력은 하지 않습니다. 목록 순서대로 올리므로 마지막 이름이 맨 앞이 됩니다."""
     if not names_in_order:
         return
-    wins = _ax_windows(cfg)
-    if not wins:
+    els = _ax_window_elements(cfg)
+    if not els:
         return
     done = []
-    for name in names_in_order:
-        el = _ax_find(wins, name)
-        if el is None:
-            continue
-        e = _AX["axs"].AXUIElementPerformAction(el, _ax_str("AXRaise"))
-        done.append(name if e == 0 else f"{name} ERR {e}")
+    action = _cf_str("AXRaise")
+    try:
+        for name in names_in_order:
+            el = _ax_find(els, name)
+            if el is None:
+                continue
+            e = _NATIVE["axs"].AXUIElementPerformAction(el, action)
+            done.append(name if e == 0 else f"{name} ERR {e}")
+    finally:
+        _cf_release(action)
+        _release_els(els)
     if cfg is None:
         return
     if cfg.get("verbose"):
@@ -787,11 +1362,11 @@ def raise_windows(names_in_order: List[str], cfg: Optional[Dict[str, Any]] = Non
         log(cfg, f"raise visible: {len(done)}")
 
 
-def verify_list(cfg: Dict[str, Any], since: Optional[float] = None) -> Optional[List[Dict[str, Any]]]:
+def verify_list(cfg: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
     wins = ax_list_windows(cfg)
     if wins is not None:
         return wins
-    return list_kakao_windows(cfg, after=since)
+    return list_kakao_windows(cfg)
 
 
 def _frame_ok(cur: Dict[str, Any], x: int, y: int, w: int, h: int) -> bool:
@@ -806,14 +1381,12 @@ def _frame_ok(cur: Dict[str, Any], x: int, y: int, w: int, h: int) -> bool:
 def verify_and_retry(
     cfg: Dict[str, Any],
     actions: List[Tuple[str, int, int, int, int]],
-    since: Optional[float] = None,
 ) -> None:
     """위치를 정한 직후 읽은 값이 아직 이동 중일 수 있습니다.
     잠시 뒤 실제 배치를 다시 읽어 계획과 다르면 다시 맞춥니다. 창을 앞으로 가져오거나 클릭하지 않습니다."""
     for attempt, wait in enumerate(VERIFY_DELAYS, 1):
         time.sleep(wait)
-        wins = verify_list(cfg, since=since)
-        since = time.time()
+        wins = verify_list(cfg)
         if not wins:
             return
         cur: Dict[str, Dict[str, Any]] = {}
@@ -843,7 +1416,7 @@ def verify_and_retry(
             log(cfg, "verify mismatch #%d: %d" % (attempt, len(bad)))
         set_windows([(n, x, y, w, h) for n, x, y, w, h, c in bad], cfg)
     time.sleep(0.1)
-    wins = verify_list(cfg, since=since) or []
+    wins = verify_list(cfg) or []
     cur = {w["name"]: w for w in wins}
     left = []
     for n, x, y, w, h in actions:
@@ -859,7 +1432,7 @@ def verify_and_retry(
             log(cfg, "verify still off: %d" % len(left))
 
 
-def load_order(cfg: Dict[str, Any]) -> List[str]:
+def _read_order_file(cfg: Dict[str, Any]) -> List[str]:
     path = order_path(cfg)
     if not path.exists():
         return []
@@ -869,11 +1442,43 @@ def load_order(cfg: Dict[str, Any]) -> List[str]:
         return []
 
 
+def ensure_order_format(cfg: Dict[str, Any]) -> None:
+    """예전 tile-order.txt(오래된 방이 앞)를 한 번만 뒤집어 newest-first로 맞춥니다."""
+    marker = format_path(cfg)
+    try:
+        if marker.is_file() and marker.read_text(encoding="utf8").strip() == ORDER_FORMAT:
+            return
+    except OSError:
+        pass
+    names = _read_order_file(cfg)
+    if names:
+        names = list(reversed(names))
+        try:
+            path = order_path(cfg)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(names) + "\n", encoding="utf8")
+        except OSError:
+            pass
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(ORDER_FORMAT + "\n", encoding="utf8")
+    except OSError:
+        pass
+
+
+def load_order(cfg: Dict[str, Any]) -> List[str]:
+    ensure_order_format(cfg)
+    return _read_order_file(cfg)
+
+
 def save_order(cfg: Dict[str, Any], names: List[str]) -> None:
     path = order_path(cfg)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(names) + ("\n" if names else ""), encoding="utf8")
+        marker = format_path(cfg)
+        if not marker.exists():
+            marker.write_text(ORDER_FORMAT + "\n", encoding="utf8")
     except OSError:
         pass
 
@@ -887,7 +1492,40 @@ def write_posfile(cfg: Dict[str, Any], x: int, y: int, w: int, h: int) -> None:
         pass
 
 
-def resolve_order(rooms: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[str]:
+def visible_and_overflow(ordered: Sequence[str], max_chats: int) -> Tuple[List[str], List[str]]:
+    max_chats = max_chats if max_chats >= 1 else 1
+    names = list(ordered)
+    return names[:max_chats], names[max_chats:]
+
+
+def overflow_room_names(
+    cfg: Dict[str, Any],
+    live_names: Optional[Sequence[str]] = None,
+) -> Set[str]:
+    order = load_order(cfg)
+    if live_names is not None:
+        live = set(live_names)
+        order = [n for n in order if n in live]
+    visible, overflow = visible_and_overflow(order, max_chat_slots(cfg))
+    return set(overflow)
+
+
+def order_newcomers(
+    newcomers: Sequence[str],
+    active: Optional[str] = None,
+) -> List[str]:
+    names = [n for n in newcomers if n]
+    if active and active in names:
+        names = [active] + [n for n in names if n != active]
+    return names
+
+
+def resolve_order(
+    rooms: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    active: Optional[str] = None,
+) -> List[str]:
+    """newest-first. index 0이 Slot 1입니다. 새 방은 앞에 넣고, 여러 개면 활성 창을 먼저 둡니다."""
     live = [w["name"] for w in rooms]
     live_set = set(live)
     prev = load_order(cfg)
@@ -895,46 +1533,37 @@ def resolve_order(rooms: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[str]
     known = set(ordered)
     newcomers = [
         w["name"]
-        for w in sorted(rooms, key=lambda r: (r["x"], r["name"]))
+        for w in sorted(rooms, key=lambda r: (r.get("idx", 0), r["x"], r["name"]))
         if w["name"] not in known
     ]
+    newcomers = order_newcomers(newcomers, active)
     if not prev:
-        ordered = [w["name"] for w in sorted(rooms, key=lambda r: (r["x"], r["name"]))]
+        # 저장된 순서가 없으면 창 앞뒤(앞이 최근)를 쓰고, 활성 창을 Slot 1로 둡니다.
+        seed = [w["name"] for w in sorted(rooms, key=lambda r: (r.get("idx", 10**9), r["x"], r["name"]))]
+        ordered = order_newcomers(seed, active)
     else:
-        ordered.extend(newcomers)
+        ordered = newcomers + ordered
     for n in live:
         if n not in ordered:
             ordered.append(n)
     return ordered
 
 
-def top_chat_name(wins: List[Dict[str, Any]]) -> Optional[str]:
-    """앞→뒤 순서 목록에서 맨 앞 채팅방 이름. 목록·사진 보기·팝업은 건너뜁니다."""
-    for w in wins:
-        if is_chat_name(w["name"]):
-            return w["name"]
-    return None
-
-
-def front_is_photo(wins: List[Dict[str, Any]]) -> bool:
-    return bool(wins) and is_photo_viewer_name(wins[0]["name"])
-
-
-def promote_front_overflow(
+def promote_overflow(
     ordered: List[str],
-    wins: List[Dict[str, Any]],
+    active: Optional[str],
     max_chats: int,
 ) -> Tuple[List[str], Optional[str]]:
-    """뒤에 깔린(overflow) 방을 다시 눌러 맨 앞으로 가져오면 그 방을 가장 최근 자리로 올립니다.
-    이미 보이는 칸 안의 방이면 순서를 바꾸지 않습니다. 사진 보기 창이 맨 앞이면 판단하지 않습니다."""
-    if len(ordered) <= max_chats or front_is_photo(wins):
+    """뒤에 깔린(overflow) 방이 활성 창이면 Slot 1로 올립니다.
+    이미 보이는 칸 안의 방이면 순서를 바꾸지 않습니다."""
+    if not active or active not in ordered:
         return ordered, None
-    top = top_chat_name(wins)
-    if not top or top not in ordered:
+    visible, overflow = visible_and_overflow(ordered, max_chats)
+    if active in visible:
         return ordered, None
-    if top in ordered[-max_chats:]:
+    if active not in overflow:
         return ordered, None
-    return [n for n in ordered if n != top] + [top], top
+    return [active] + [n for n in ordered if n != active], active
 
 
 def split_widths(avail: int, n: int) -> List[int]:
@@ -979,15 +1608,24 @@ def write_example_config(cfg: Dict[str, Any]) -> int:
 
 
 def collect_windows(cfg: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
-    """위치 판단은 AX 직접 조회를 우선합니다. poller 스냅샷은 조금 늦을 수 있습니다.
-    다른 데스크톱에 있어 System Events가 창을 못 보는 경우(스냅샷이 빈 목록)에는 손대지 않습니다."""
+    """위치 판단은 AX 직접 조회를 우선합니다."""
     wins = ax_list_windows(cfg)
-    snap = read_snapshot(cfg)
-    if wins is not None and snap is not None and not snap.get("wins"):
-        wins = []
     if wins is None:
         wins = list_kakao_windows(cfg)
     return wins
+
+
+def poll_watch_state(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """감시용 한 번 조회. 실패하면 None(창이 닫힌 것으로 보지 않음)."""
+    pid = kakao_pid(cfg)
+    if pid is None:
+        return dict(state="NO_PROCESS", wins=[], names=(), active=None)
+    wins = ax_list_windows(cfg)
+    if wins is None:
+        return None
+    names = tuple(sorted(w["name"] for w in wins if is_chat_name(w["name"])))
+    active = active_chat_name(cfg, wins)
+    return dict(state="ok", wins=wins, names=names, active=active)
 
 
 def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
@@ -1052,11 +1690,10 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
         log(cfg, "leave off-display rooms: " + names_for_log(cfg, off))
 
     prev_order = load_order(cfg)
-    max_chats = int(cfg.get("max_chats") or 3)
-    if max_chats < 1:
-        max_chats = 1
-    ordered_names = resolve_order(rooms, cfg)
-    ordered_names, promoted = promote_front_overflow(ordered_names, wins, max_chats)
+    max_chats = max_chat_slots(cfg)
+    active = active_chat_name(cfg, wins)
+    ordered_names = resolve_order(rooms, cfg, active=active)
+    ordered_names, promoted = promote_overflow(ordered_names, active, max_chats)
     if promoted:
         log(cfg, "promote re-clicked overflow room: " + names_for_log(cfg, [promoted]))
     rooms_by_name: Dict[str, List[Dict[str, Any]]] = {}
@@ -1082,8 +1719,8 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
     visible_rooms = ordered
     overflow: List[Dict[str, Any]] = []
     if len(ordered) > max_chats:
-        visible_rooms = ordered[-max_chats:]
-        overflow = ordered[:-max_chats]
+        visible_rooms = ordered[:max_chats]
+        overflow = ordered[max_chats:]
         log(
             cfg,
             f"more than {max_chats} chats ({len(ordered)}); "
@@ -1137,26 +1774,28 @@ def tile(cfg: Optional[Dict[str, Any]] = None) -> int:
     # 새 창이 열렸거나 뒤에 깔린 방을 끌어올렸으면, 보이는 칸을 넘치는 창 위로 올려 가려지지 않게 합니다.
     need_raise = bool(promoted) or bool(newcomers)
     visible_names = [w["name"] for w in visible_rooms]
+    overflow_names = [w["name"] for w in overflow]
+    floating = floating_names(wins)
+    raise_names = raise_order(overflow_names, visible_names, floating)
 
     if not pending:
         if not QUIET:
             log(cfg, "already tiled " + plan)
             print(plan)
         if need_raise:
-            raise_windows(visible_names, cfg)
+            raise_windows(raise_names, cfg)
         return 0
 
     t0 = time.perf_counter()
-    since = time.time()
     code, out, err = set_windows(pending, cfg)
     if code != 0:
         log(cfg, f"set failed {err} {out}")
         return 2
     ms = (time.perf_counter() - t0) * 1000
     log(cfg, "tiled in %.0fms " % ms + (out.replace("\n", " | ") if (out and cfg.get("verbose")) else plan))
-    verify_and_retry(cfg, actions, since=since)
+    verify_and_retry(cfg, actions)
     if need_raise:
-        raise_windows(visible_names, cfg)
+        raise_windows(raise_names, cfg)
     if not QUIET:
         print(out or plan) if cfg.get("verbose") else print(plan)
     return 0
